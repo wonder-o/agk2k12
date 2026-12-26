@@ -27,7 +27,8 @@ from agk2config import save_config as shared_save_config
 
 BASE_URL = SHARED_BASE_URL
 VIDEO_PATH = "/v1/videos"
-UPLOAD_PATH = "/v1/media/uploads"
+IMAGE_UPLOAD_PATH = "/v1/uploads/images"
+AUDIO_UPLOAD_PATH = "/v1/media/uploads"
 TERMINAL_STATUSES = {"completed", "failed", "cancelled", "expired"}
 KEY_ENV_NAMES = ("AGK2K12_API_KEY",)
 MUSE_DURATIONS = {
@@ -280,20 +281,31 @@ def multipart_request(kind: str, file_path: str, timeout: float = 300.0) -> Any:
     path = Path(file_path).expanduser()
     if not path.is_file():
         raise ClientError(f"找不到本地素材：{path}")
-    if path.stat().st_size > 50 * 1024 * 1024:
-        raise ClientError("单个上传素材不能超过 50 MiB")
+    if kind not in ("image", "audio"):
+        raise ClientError(f"不支持的上传素材类型：{kind}")
+    if kind == "audio" and path.stat().st_size > 50 * 1024 * 1024:
+        raise ClientError("单个音频素材不能超过 50 MiB")
     boundary = "----agk2video-" + os.urandom(12).hex()
     mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
     filename = path.name.replace("\r", "").replace("\n", "").replace('"', "")
     data = path.read_bytes()
-    parts = [
-        f"--{boundary}\r\nContent-Disposition: form-data; name=\"kind\"\r\n\r\n{kind}\r\n".encode(),
+    parts = []
+    if kind == "audio":
+        parts.append(
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"kind\"\r\n\r\n"
+            f"audio\r\n".encode()
+        )
+    parts.extend([
         (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n"
          f"Content-Type: {mime}\r\n\r\n").encode() + data + b"\r\n",
         f"--{boundary}--\r\n".encode(),
-    ]
+    ])
+    body = b"".join(parts)
+    if kind == "image" and len(body) > 20 * 1024 * 1024:
+        raise ClientError("图片上传请求（含 multipart 表单开销）不能超过 20 MiB")
     key = api_key(required=True)
-    req = Request(api_url(UPLOAD_PATH), data=b"".join(parts), method="POST", headers={
+    upload_path = IMAGE_UPLOAD_PATH if kind == "image" else AUDIO_UPLOAD_PATH
+    req = Request(api_url(upload_path), data=body, method="POST", headers={
         "Authorization": f"Bearer {key}", "Accept": "application/json",
         "Content-Type": f"multipart/form-data; boundary={boundary}", "User-Agent": "agk2video/2.0",
     })

@@ -67,6 +67,8 @@
 
 ## 上传、查询与下载
 
-`POST /v1/media/uploads` 使用 multipart 字段 `kind=image|audio` 与 `file`，单文件不超过 50 MiB。本地视频不支持上传。`GET /v1/videos/{task_id}` 查询，默认每 5 秒一次。`pending`、`queued`、`in_progress` 不是终态。`failed` 即使 HTTP 200 也算失败，保留原 JSON 和 `error`，CLI 返回非零。超时后使用原 ID 查询，不自动重新提交。
+本地图片通过 `POST /v1/uploads/images` 上传，multipart 只需 `file` 字段，整个请求（含表单开销）不得超过 20 MiB。服务端按文件内容识别 PNG、JPEG、WebP、GIF，其他格式返回 415。成功响应包含 `url`、`filename`、`content_type`、`size`；后续创建请求使用响应的 `url`，不要依赖 URL 的域名、对象 Key 或查询参数结构。收到 503 表示用户参考图片上传存储不可用，应由管理员检查独立的存储配置。
+
+本地音频仍使用旧的 `POST /v1/media/uploads`，multipart 字段为 `kind=audio` 和 `file`，单文件不超过 50 MiB。本地视频不支持上传。`GET /v1/videos/{task_id}` 查询，默认每 5 秒一次。`pending`、`queued`、`in_progress` 不是终态。`failed` 即使 HTTP 200 也算失败，保留原 JSON 和 `error`，CLI 返回非零。超时后使用原 ID 查询，不自动重新提交。
 
 `completed` 后优先从 `data[0].url` 下载，不携带 API key。缺少直链时兼容旧任务的 `GET /v1/videos/{task_id}/content`，仅向网关发送 Bearer 鉴权。HappyWan 附件未给出响应样例，需按实际返回确认。`--download` 保存视频本身，尾帧链接和 `usage` 等信息保留在响应 JSON 中。
