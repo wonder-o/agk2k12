@@ -1,0 +1,4 @@
+interface:
+  display_name: "agk2k12"
+  short_description: "用自然语言规划画面，生成或编辑图片，再按你的创意制作视频"
+  default_prompt: "用 $agk2k12 按我的提示词和参考素材规划画面，生成图片并制作视频。"
