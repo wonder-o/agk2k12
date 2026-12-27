@@ -25,7 +25,7 @@ class Agk2LlmTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_defaults_and_supported_models(self):
-        self.assertEqual(agk2llm.effective_model(), "gpt-6.3-astra")
+        self.assertEqual(agk2llm.effective_model(), "gpt-6.2-sol")
         self.assertEqual(agk2llm.SUPPORTED_MODELS, ("gpt-6.3-astra", "gpt-6.2-sol"))
         self.assertTrue(agk2llm.get_base_url().endswith("/v1"))
 
@@ -40,7 +40,7 @@ class Agk2LlmTests(unittest.TestCase):
                                   "system": None, "image": [], "image_url": [], "model": None,
                                   "json": True, "max_output_tokens": 500, "command": "analyze"})
         payload = agk2llm.make_payload(args)
-        self.assertEqual(payload["model"], "gpt-6.3-astra")
+        self.assertEqual(payload["model"], "gpt-6.2-sol")
         self.assertIn("input", payload)
         self.assertNotIn("messages", payload)
         self.assertEqual(payload["text"]["format"]["type"], "json_object")

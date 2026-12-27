@@ -118,7 +118,7 @@ python -X utf8 scripts/agk2k12.py doctor
 
 | 环节 | 客户端 | 内置默认模型 | 在 `run` 中切换 |
 | --- | --- | --- | --- |
-| 文字问答、读图、规划提示词 | `agk2llm.py` | `gpt-6.3-astra` | `--llm-model` |
+| 文字问答、读图、规划提示词 | `agk2llm.py` | `gpt-6.2-sol` | `--llm-model` |
 | 生成图片、编辑参考图 | `agk2img.py` | `gpt-image-flash` | `--image-model` |
 | 生成并下载视频 | `agk2video.py` | `muse-video` | `--video-model` |
 

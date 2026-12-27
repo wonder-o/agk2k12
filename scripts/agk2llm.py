@@ -15,7 +15,7 @@ from agk2config import load_config as shared_load_config
 from agk2config import save_config as shared_save_config
 
 BASE_URL = GATEWAY_BASE_URL
-DEFAULT_MODEL = "gpt-6.3-astra"
+DEFAULT_MODEL = "gpt-6.2-sol"
 SUPPORTED_MODELS = ("gpt-6.3-astra", "gpt-6.2-sol")
 MAX_ATTEMPTS = 5
 PLAN_INSTRUCTIONS = (
