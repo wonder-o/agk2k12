@@ -14,7 +14,7 @@ import stat
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, NamedTuple, Optional, Sequence
+from typing import Any, Callable, Dict, NamedTuple, Optional, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlsplit
 from urllib.request import Request, urlopen
@@ -27,9 +27,10 @@ from agk2config import save_config as shared_save_config
 
 BASE_URL = SHARED_BASE_URL
 VIDEO_PATH = "/v1/videos"
+ARK_PATH = "/api/v3/contents/generations/tasks"
 IMAGE_UPLOAD_PATH = "/v1/uploads/images"
 AUDIO_UPLOAD_PATH = "/v1/media/uploads"
-TERMINAL_STATUSES = {"completed", "failed", "cancelled", "expired"}
+FAILURE_STATUSES = {"failed", "cancelled", "expired"}
 KEY_ENV_NAMES = ("AGK2K12_API_KEY",)
 MUSE_DURATIONS = {
     "muse-video": 10,
@@ -66,13 +67,15 @@ SD25 = VideoSpec("sd25", SD_FULL, ADAPTIVE_RATIOS, (4, 30), (30, 10, 10))
 WAN = VideoSpec("wan", ("480P", "720P", "1080P"), STANDARD_RATIOS, (1, None), (None, None, None))
 HAPPY = VideoSpec("happy", WAN.resolutions, ADAPTIVE_RATIOS, (2, 45), (50, 10, 10))
 H3 = VideoSpec("h3", ("720p", "1080p", "2K", "4k"), ADAPTIVE_RATIOS, (4, 15), (9, 3, 3))
-VIDEO_SPECS = {
+ARK_MODELS = {
     "doubao-seedance-2-0": SD20,
     "doubao-seedance-2-0-fast": SD20._replace(resolutions=SD_FULL[:2]),
     "doubao-seedance-2-0-mini": SD20._replace(resolutions=SD_FULL[:2]),
     "doubao-seedance-2-5": SD25,
-    # Flash only has a separate resolution row. Otherwise follow the 2.5 family.
-    "doubao-seedance-2-5-flash": SD25._replace(resolutions=SD_FULL[:2]),
+    "doubao-seedance-2-5-flash": SD25._replace(resolutions=SD_FULL[:2], limits=(10, 5, 5)),
+}
+VIDEO_SPECS = {
+    **ARK_MODELS,
     "magi-2": VideoSpec("magi", ("1080p",), WIDE_RATIOS, (4, 30), (10, 5, 5)),
     "wan3.0-video": WAN,
     "wan3.0-video-prime": WAN,
@@ -85,11 +88,14 @@ VIDEO_SPECS = {
 SUPPORTED_MODELS = tuple(MUSE_DURATIONS) + tuple(VIDEO_SPECS)
 VIDEO_FIELDS = {"model", "prompt", "duration", "resolution", "ratio", "images"}
 REFERENCES = {"videos", "audios"}
-SD_FIELDS = REFERENCES | {"generate_audio", "watermark", "return_last_frame", "web_search",
-                          "camera_fixed", "seed", "omni_reference_task_type", "output_format"}
+ARK_FIELDS = {"model", "content", "resolution", "ratio", "duration", "generate_audio", "watermark",
+              "return_last_frame", "callback_url", "execution_expires_after", "safety_identifier",
+              "camera_fixed", "seed", "frames", "output_format"}
+ARK_MEDIA = {"images": ("image_url", "reference_image"), "videos": ("video_url", "reference_video"),
+             "audios": ("audio_url", "reference_audio")}
 FAMILY_FIELDS = {
-    "sd20": SD_FIELDS,
-    "sd25": SD_FIELDS | {"draft", "draft_task_id"},
+    "sd20": ARK_FIELDS | {"priority", "tools"},
+    "sd25": ARK_FIELDS | {"draft", "service_tier", "omni_reference_task_type"},
     "magi": REFERENCES | {"generate_audio", "enhance_prompt", "seed"},
     "wan": REFERENCES | {"files", "links"},
     "kling": {"negative_prompt", "camera_control", "generate_audio"},
@@ -134,8 +140,7 @@ def save_config(data: Dict[str, Any]) -> Path:
 def configured_model() -> Optional[str]:
     data = load_config()
     value = str(data.get("video_model") or (data.get("current_model") if os.environ.get("AGK2VIDEO_CONFIG") else "") or "").strip()
-    # Do not send a model saved by the pre-v1 client or an unknown model to the
-    # new /v1/videos API.
+    # Ignore unsupported model IDs saved by older clients.
     return value if value in SUPPORTED_MODELS else None
 
 
@@ -225,13 +230,25 @@ def api_url(path: str) -> str:
 
 def checked_task_id(task_id: str) -> str:
     value = task_id.strip()
-    if not value or any(ch in value for ch in "/\\?#"):
+    if not value or value in (".", "..") or any(ch in "/\\?#%" or ch.isspace() for ch in value):
         raise ClientError("task ID 不能为空，且不能包含路径或查询字符")
     return value
 
 
-def task_path(task_id: str, content: bool = False) -> str:
-    return f"{VIDEO_PATH}/{checked_task_id(task_id)}" + ("/content" if content else "")
+def video_endpoint(model: str) -> str:
+    return ARK_PATH if model in ARK_MODELS else VIDEO_PATH
+
+
+def lookup_endpoint(args: argparse.Namespace) -> str:
+    if args.model:
+        return video_endpoint(args.model)
+    if args.task_id and args.task_id.strip().startswith("cgt-"):
+        return ARK_PATH
+    return video_endpoint(effective_model())
+
+
+def task_path(task_id: str, endpoint: str) -> str:
+    return f"{endpoint}/{checked_task_id(task_id)}"
 
 
 def request(method: str, path: str, payload: Any = None, timeout: float = 60.0,
@@ -241,9 +258,13 @@ def request(method: str, path: str, payload: Any = None, timeout: float = 60.0,
                        "User-Agent": "agk2video/2.0"}
     if headers:
         request_headers.update(headers)
+    if path == ARK_PATH or path.startswith(ARK_PATH + "/"):
+        request_headers["Content-Type"] = "application/json"
     body = None
     if payload is not None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        if path == ARK_PATH and len(body) > 64 * 1024 * 1024:
+            raise ClientError("方舟请求体不能超过 64 MiB，大文件请使用公网 URL")
         request_headers.setdefault("Content-Type", "application/json")
     req = Request(api_url(path), data=body, headers=request_headers, method=method.upper())
     try:
@@ -402,14 +423,22 @@ def normalize_video_aliases(payload: Dict[str, Any], family: str) -> None:
 
 
 def default_image_roles(payload: Dict[str, Any], family: str, count: int) -> list[str]:
-    if family == "happy" and (payload.get("videos") or payload.get("audios") or
-                              payload.get("reference_task_type", "auto") != "auto"):
+    mode = payload.get("reference_task_type", payload.get("omni_reference_task_type", "auto"))
+    if family in ("happy", "sd20", "sd25") and (payload.get("videos") or payload.get("audios") or mode != "auto"):
         return ["reference_image"] * count
     if count == 1:
         return ["first_frame"]
     if count == 2 and family not in ("magi", "happy"):
         return ["first_frame", "last_frame"]
     return ["reference_image"] * count
+
+
+def media_item(item: Any, default_role: str, label: str) -> tuple[Any, Any]:
+    if not isinstance(item, dict):
+        return item, default_role
+    if set(item) - {"url", "role", "type"} or ("role" in item and "type" in item):
+        raise ClientError(f"{label} 仅支持 url 和 role（或 type）")
+    return item.get("url"), item.get("role", item.get("type", default_role))
 
 
 def validate_video_media(payload: Dict[str, Any], spec: VideoSpec) -> set[str]:
@@ -435,12 +464,7 @@ def validate_video_media(payload: Dict[str, Any], spec: VideoSpec) -> set[str]:
             allowed = {MEDIA_ROLES[field]}
         for index, item in enumerate(items):
             label = f"{field}[{index}]"
-            url, role = item, defaults[index]
-            if isinstance(item, dict):
-                if set(item) - {"url", "role", "type"} or ("role" in item and "type" in item):
-                    raise ClientError(f"{label} 仅支持 url 和 role（或 type）")
-                url = item.get("url")
-                role = item.get("role", item.get("type", role))
+            url, role = media_item(item, defaults[index], label)
             if not is_http_url(url):
                 raise ClientError(f"{label} 需要公网 HTTP(S) URL")
             if spec.family == "magi" and urlsplit(url).scheme != "https":
@@ -450,15 +474,145 @@ def validate_video_media(payload: Dict[str, Any], spec: VideoSpec) -> set[str]:
             if role in ("first_frame", "last_frame") and role in roles:
                 raise ClientError(f"{role} 只能提供一张图片")
             roles.add(role)
-            if isinstance(item, dict) or (spec.family in ("sd20", "sd25") and field != "images"):
+            if isinstance(item, dict):
                 items[index] = {"url": url, "role": role}
     return roles
+
+
+def build_ark_content(payload: Dict[str, Any]) -> None:
+    """Translate CLI shortcuts once. Native content keeps its original ordering."""
+    if "web_search" in payload:
+        if not isinstance(payload["web_search"], bool):
+            raise ClientError("web_search 必须是 JSON 布尔值")
+        if "tools" in payload:
+            raise ClientError("web_search 与 tools 只能填写一个")
+        if payload.pop("web_search"):
+            payload["tools"] = [{"type": "web_search"}]
+    if "content" in payload:
+        if {"prompt", "draft_task_id", *ARK_MEDIA} & payload.keys():
+            raise ClientError("原生 content 不能与提示词、素材或样片 ID 快捷参数混用")
+        return
+    content = payload["content"] = []
+    if "prompt" in payload:
+        content.append({"type": "text", "text": payload.pop("prompt")})
+    if "draft_task_id" in payload:
+        content.append({"type": "draft_task", "draft_task": {"id": payload.pop("draft_task_id")}})
+    family = ARK_MODELS[payload["model"]].family
+    for field, (kind, role) in ARK_MEDIA.items():
+        items = payload.pop(field, [])
+        if not isinstance(items, list):
+            raise ClientError(f"{field} 必须是 JSON 数组")
+        defaults = default_image_roles(payload, family, len(items)) if field == "images" else [role] * len(items)
+        for index, item in enumerate(items):
+            url, usage = media_item(item, defaults[index], f"{field}[{index}]")
+            content.append({"type": kind, kind: {"url": url}, "role": usage})
+
+
+def is_ark_media_url(kind: str, url: Any) -> bool:
+    if not isinstance(url, str):
+        return False
+    if url.startswith("asset://"):
+        return len(url) > len("asset://") and not any(c.isspace() for c in url)
+    if not url.startswith("data:"):
+        return is_http_url(url)
+    if kind == "video_url":
+        return False
+    header, _, data = url.partition(",")
+    if kind == "image_url":
+        if not header.startswith("data:image/"):
+            return False
+        limit = 30 * 1024 * 1024 - 1
+    else:
+        if not header.startswith("data:audio/"):
+            return False
+        limit = 15 * 1024 * 1024
+    if not header.endswith(";base64"):
+        return False
+    try:
+        size = len(base64.b64decode(data, validate=True))
+    except (ValueError, binascii.Error):
+        return False
+    if size > limit:
+        raise ClientError("方舟单张图片需小于 30 MiB，单段音频不能超过 15 MiB")
+    return size > 0
+
+
+def validate_ark_content(payload: Dict[str, Any], spec: VideoSpec) -> set[str]:
+    content = payload.get("content")
+    if not isinstance(content, list) or not content:
+        raise ClientError("方舟 content 需要非空的文本、素材或样片列表")
+    media = {kind: (role, limit) for (kind, role), limit in zip(ARK_MEDIA.values(), spec.limits)}
+    counts = dict.fromkeys(media, 0)
+    roles = set()
+    for index, item in enumerate(content):
+        label = f"content[{index}]"
+        kind = item.get("type") if isinstance(item, dict) else None
+        if not isinstance(kind, str) or kind not in (*media, "text", "draft_task"):
+            raise ClientError(f"{label} 的 type 无效")
+        if kind == "text":
+            if set(item) != {"type", "text"} or not isinstance(item["text"], str) or not item["text"].strip():
+                raise ClientError(f"{label} 需要非空 text")
+            continue
+        value = item.get(kind)
+        if kind == "draft_task":
+            draft_id = value.get("id") if isinstance(value, dict) else None
+            if (payload["model"] != "doubao-seedance-2-5" or payload.get("draft") or len(content) != 1
+                    or not isinstance(draft_id, str) or not draft_id.strip()
+                    or set(item) != {"type", kind} or set(value) != {"id"}):
+                raise ClientError("只有 doubao-seedance-2-5 可用独立的 draft_task.id 转正片")
+            continue
+        default_role, limit = media[kind]
+        counts[kind] += 1
+        if counts[kind] > limit:
+            raise ClientError(f"{payload['model']} 的 {kind} 最多允许 {limit} 项")
+        if (set(item) - {"type", kind, "role"} or not isinstance(value, dict) or set(value) != {"url"}
+                or not is_ark_media_url(kind, value["url"])):
+            raise ClientError(f"{label}.{kind}.url 需要公网 URL、asset:// 素材 ID 或图片/音频 Data URL")
+        role = item.get("role")
+        if kind == "image_url":
+            if "role" not in item:
+                if sum(part.get("type") == kind for part in content if isinstance(part, dict)) != 1:
+                    raise ClientError("多张图片必须逐一指定 role")
+                role = "first_frame"
+            if role not in ("first_frame", "last_frame", default_role):
+                raise ClientError(f"{label} 的图片角色无效")
+            if role != default_role and role in roles:
+                raise ClientError(f"{role} 只能提供一张图片")
+        elif role != default_role:
+            raise ClientError(f"{label} 需要 role={default_role}")
+        roles.add(role)
+    if "last_frame" in roles and "first_frame" not in roles:
+        raise ClientError("Seedance 尾帧必须搭配首帧")
+    return roles
+
+
+def validate_ark_options(payload: Dict[str, Any]) -> None:
+    model = payload["model"]
+    for field, low, high in (("priority", 0, 9), ("execution_expires_after", 3600, 259200)):
+        if field in payload and (type(payload[field]) is not int or not low <= payload[field] <= high):
+            raise ClientError(f"{field} 必须是 {low}–{high} 的整数")
+    if "frames" in payload and ("duration" in payload or type(payload["frames"]) is not int or payload["frames"] <= 0):
+        raise ClientError("frames 需要正整数且不能与 duration 同时传入")
+    if "safety_identifier" in payload:
+        identifier = payload["safety_identifier"]
+        if not isinstance(identifier, str) or not identifier.isascii() or not 1 <= len(identifier) <= 64:
+            raise ClientError("safety_identifier 需要 1–64 个 ASCII 字符")
+    if payload.get("service_tier", "default") not in ("default", "flex"):
+        raise ClientError("service_tier 仅支持 default 或 flex")
+    if "tools" in payload and payload["tools"] not in ([], [{"type": "web_search"}]):
+        raise ClientError("tools 仅支持 web_search")
+    if "draft" in payload and model != "doubao-seedance-2-5":
+        raise ClientError("只有 doubao-seedance-2-5 支持 draft")
+    if payload.get("draft") and payload.setdefault("resolution", "480p") != "480p":
+        raise ClientError("样片仅支持 resolution=480p")
 
 
 def validate_video_payload(payload: Dict[str, Any], spec: VideoSpec) -> None:
     model, family = payload["model"], spec.family
     normalize_video_aliases(payload, family)
-    unsupported = set(payload) - VIDEO_FIELDS - FAMILY_FIELDS[family]
+    ark = model in ARK_MODELS
+    allowed = FAMILY_FIELDS[family] if ark else VIDEO_FIELDS | FAMILY_FIELDS[family]
+    unsupported = set(payload) - allowed
     if unsupported:
         raise ClientError(f"{model} 不支持这些字段：{', '.join(sorted(unsupported))}")
     for key in BOOL_FIELDS:
@@ -492,31 +646,27 @@ def validate_video_payload(payload: Dict[str, Any], spec: VideoSpec) -> None:
         raise ClientError("negative_prompt 必须是字符串")
     if "camera_control" in payload and not isinstance(payload["camera_control"], dict):
         raise ClientError("camera_control 必须是 JSON 对象")
-    formats = ("mp4",) if family == "sd20" else ("mp4", "mov")
+    formats = ("mp4",) if family == "sd20" or model == "doubao-seedance-2-5-flash" else ("mp4", "mov")
     if payload.get("output_format", "mp4") not in formats:
         raise ClientError(f"{model} 的 output_format 可选 {', '.join(formats)}")
 
-    roles = validate_video_media(payload, spec)
-    prompt = payload.get("prompt")
-    optional = "draft_task_id" in payload or (family == "happy" and roles)
-    if not optional or "prompt" in payload:
+    if ark:
+        validate_ark_options(payload)
+        roles = validate_ark_content(payload, spec)
+    else:
+        roles = validate_video_media(payload, spec)
+    if not ark and ("prompt" in payload or not (family == "happy" and roles)):
+        prompt = payload.get("prompt")
         if not isinstance(prompt, str) or not prompt.strip():
             raise ClientError("请求需要非空 prompt")
         limit = {"kling": 2000, "magi": 15000}.get(family)
         if limit and len(prompt) > limit:
             raise ClientError(f"{model} 的 prompt 不能超过 {limit} 个字符")
-    if payload.get("draft") and payload.setdefault("resolution", "480p") != "480p":
-        raise ClientError("样片仅支持 resolution=480p")
-    if "draft_task_id" in payload:
-        draft_id = payload["draft_task_id"]
-        if not isinstance(draft_id, str) or not draft_id.strip() or "resolution" not in payload or payload.get("draft"):
-            raise ClientError("样片转正片需要有效的 draft_task_id 和目标 resolution，不能同时开启 draft")
-
     frames = roles & {"first_frame", "last_frame"}
-    if family in ("wan", "h3", "happy") and frames and roles - frames:
+    if (ark or family in ("wan", "h3", "happy")) and frames and roles - frames:
         raise ClientError(f"{model} 的首尾帧与参考素材互斥，参考图请使用 --reference-image")
     if family in ("sd20", "wan", "h3") and "reference_audio" in roles:
-        if not (payload.get("images") or payload.get("videos")):
+        if not (roles & {"reference_image", "reference_video"}):
             raise ClientError(f"{model} 的参考音频必须搭配图片或视频")
     if family == "h3":
         if "duration" not in payload or "resolution" not in payload:
@@ -524,15 +674,15 @@ def validate_video_payload(payload: Dict[str, Any], spec: VideoSpec) -> None:
         if not roles and payload.get("ratio", "adaptive") == "adaptive":
             raise ClientError("MiniMax 文生视频需要非 adaptive 的 ratio")
     mode = payload.get("reference_task_type", payload.get("omni_reference_task_type", "auto"))
-    modes = ("auto", "edit", "extend", "reference") if family == "happy" else ("auto", "edit", "extend")
-    if mode not in modes or (family == "sd20" and mode != "auto"):
+    modes = ("auto", "edit", "extend", "reference") if family in ("happy", "sd25") else ("auto", "edit", "extend")
+    if mode not in modes or (ark and mode != "auto" and frames):
         raise ClientError(f"{model} 不支持任务类型 {mode}")
     if mode in ("edit", "extend"):
         if "reference_video" not in roles:
             raise ClientError(f"{mode} 需要参考视频 videos")
         if mode == "extend" and family == "happy" and roles != {"reference_video"}:
             raise ClientError("HappyWan 延长只允许传入 videos 素材")
-        if mode == "edit" and payload.setdefault("duration", -1) != -1:
+        if mode == "edit" and ("frames" in payload or payload.setdefault("duration", -1) != -1):
             raise ClientError("视频编辑需要 duration=-1")
     if mode in ("edit", "extend") or (frames and family in ("sd25", "h3")):
         if payload.setdefault("ratio", "adaptive") != "adaptive":
@@ -603,7 +753,8 @@ def build_create_payload(args: argparse.Namespace) -> Dict[str, Any]:
     if args.ratio is not None:
         payload["aspect_ratio" if muse else "ratio"] = args.ratio
     for key in ("resolution", "camera_motion", "seed", "output_format", "draft_task_id",
-                "negative_prompt", "callback_url", *BOOL_FIELDS):
+                "negative_prompt", "callback_url", "priority", "service_tier", "execution_expires_after",
+                "safety_identifier", *BOOL_FIELDS):
         value = getattr(args, key)
         if value is not None:
             payload[key] = value
@@ -650,6 +801,8 @@ def build_create_payload(args: argparse.Namespace) -> Dict[str, Any]:
         payload["links"] = args.link_url
     if muse:
         payload.setdefault("seconds", str(MUSE_DURATIONS[model]))
+    if model in ARK_MODELS:
+        build_ark_content(payload)
     validate_payload(payload)
     return payload
 
@@ -662,40 +815,60 @@ def task_id_from(value: Any) -> Optional[str]:
     return None
 
 
+def success_status(endpoint: str) -> str:
+    return "succeeded" if endpoint == ARK_PATH else "completed"
+
+
+def query_task(task_id: str, endpoint: str, timeout: float) -> Dict[str, Any]:
+    result = request("GET", task_path(task_id, endpoint), timeout=timeout)
+    if not isinstance(result, dict):
+        raise ClientError("任务查询返回的 JSON 不是对象")
+    status = str(result.get("status") or "").lower()
+    if endpoint == ARK_PATH and status not in FAILURE_STATUSES | {"queued", "running", "succeeded"}:
+        raise ClientError(f"方舟任务 {task_id} 返回未知状态 {status!r} {extract_error_message(result)}")
+    return result
+
+
 def wait_for_task(task_id: str, poll_interval: float, wait_timeout: float,
-                  request_timeout: float) -> Dict[str, Any]:
+                  request_timeout: float, endpoint: str) -> Dict[str, Any]:
     if poll_interval < 0 or wait_timeout < 0:
         raise ClientError("轮询间隔和等待超时不能为负数")
     deadline = time.monotonic() + wait_timeout
     while True:
-        result = request("GET", task_path(task_id), timeout=request_timeout)
-        if not isinstance(result, dict):
-            raise ClientError("任务查询返回的 JSON 不是对象")
+        result = query_task(task_id, endpoint, request_timeout)
         status = str(result.get("status") or "").lower()
-        print(f"task {task_id}: {status or 'unknown'} ({result.get('progress', 0)}%)", file=sys.stderr)
-        if status in TERMINAL_STATUSES:
+        progress = f" ({result['progress']}%)" if "progress" in result else ""
+        print(f"task {task_id}: {status or 'unknown'}{progress}", file=sys.stderr)
+        if status in FAILURE_STATUSES or status == success_status(endpoint):
             return result
         if time.monotonic() >= deadline:
             raise ClientError(f"任务 {task_id} 在 {wait_timeout:g} 秒内未完成")
         time.sleep(poll_interval)
 
 
-def finish_task(result: Dict[str, Any], task_id: str, args: argparse.Namespace) -> Dict[str, Any]:
+def finish_task(result: Dict[str, Any], task_id: str, args: argparse.Namespace,
+                endpoint: str) -> Dict[str, Any]:
     if not isinstance(result, dict):
         raise ClientError("任务查询返回的 JSON 不是对象")
     status = str(result.get("status") or "").lower()
-    if not args.download or status in TERMINAL_STATUSES - {"completed"}:
+    if not args.download or status in FAILURE_STATUSES:
         return result
-    if status != "completed":
+    if status != success_status(endpoint):
         raise ClientError(f"任务未完成，当前状态为 {status}")
     path = Path(args.download).expanduser()
     if path.exists() and not args.overwrite:
         raise ClientError(f"输出文件已存在：{path}，如需覆盖请传 --overwrite")
-    data = result.get("data")
-    url = data[0].get("url") if isinstance(data, list) and data and isinstance(data[0], dict) else None
-    if url is not None and not is_http_url(url):
-        raise ClientError("任务返回的 data[0].url 必须是 HTTP(S) URL")
-    source = url or task_path(task_id, content=True)
+    if endpoint == ARK_PATH:
+        content = result.get("content")
+        source = content.get("video_url") if isinstance(content, dict) else None
+        if not is_http_url(source):
+            raise ClientError(f"方舟任务 {task_id} 缺少有效的 content.video_url")
+    else:
+        data = result.get("data")
+        url = data[0].get("url") if isinstance(data, list) and data and isinstance(data[0], dict) else None
+        if url is not None and not is_http_url(url):
+            raise ClientError("任务返回的 data[0].url 必须是 HTTP(S) URL")
+        source = url or task_path(task_id, endpoint) + "/content"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(request_bytes(source, timeout=args.timeout))
     result["downloaded_video"] = str(path)
@@ -750,45 +923,67 @@ def cmd_model(args: argparse.Namespace) -> Any:
 
 def cmd_doctor(args: argparse.Namespace) -> Any:
     configured = bool(api_key(required=False))
-    result = {"base_url": BASE_URL, "video_endpoint": api_url(VIDEO_PATH),
+    endpoint = lookup_endpoint(args)
+    result = {"base_url": BASE_URL, "video_endpoint": api_url(endpoint),
               "api_key_configured": configured, "config_file": str(config_path()),
-              "effective_model": effective_model()}
+              "effective_model": args.model or effective_model()}
     if args.check:
         if not configured:
             raise ClientError("doctor --check 需要先配置 API key")
         if args.task_id:
             result["check"] = "ok"
-            result["response"] = request("GET", task_path(args.task_id), timeout=args.timeout)
+            result["response"] = query_task(args.task_id, endpoint, args.timeout)
         else:
             result["check"] = "skipped"
             result["reason"] = "文档未提供任务列表或健康检查接口；可用 --task-id 查询已知任务验证鉴权"
     return result
 
 
+def create_video(payload: Dict[str, Any], args: argparse.Namespace,
+                 on_created: Optional[Callable[[str], None]] = None) -> tuple[Optional[str], Any]:
+    """Share submission, receipt handling and polling between the CLI and pipeline."""
+    endpoint = video_endpoint(payload["model"])
+    created = request("POST", endpoint, payload=payload, timeout=args.timeout)
+    if endpoint == ARK_PATH:
+        task_id = created.get("id") if isinstance(created, dict) else None
+        if not isinstance(task_id, str) or not task_id.strip():
+            raise ClientError(f"方舟创建响应缺少 id，提交结果未知，请先核对任务。{extract_error_message(created)}")
+    else:
+        task_id = task_id_from(created)
+    if task_id and on_created:
+        on_created(task_id)
+    if not (args.wait or args.download):
+        return task_id, created
+    status = str(created.get("status")).lower() if isinstance(created, dict) else ""
+    if endpoint == VIDEO_PATH and status in FAILURE_STATUSES | {"completed"}:
+        return task_id, finish_task(created, task_id or "", args, endpoint)
+    if not task_id:
+        raise ClientError("创建响应没有返回 id 或 task_id，无法轮询")
+    result = wait_for_task(task_id, args.poll_interval, args.wait_timeout, args.timeout, endpoint)
+    return task_id, finish_task(result, task_id, args, endpoint)
+
+
 def cmd_create(args: argparse.Namespace) -> Any:
     payload = build_create_payload(args)
     if args.dry_run:
-        return {"method": "POST", "url": api_url(VIDEO_PATH), "body": payload}
-    created = request("POST", VIDEO_PATH, payload=payload, timeout=args.timeout)
-    task_id = task_id_from(created)
-    if not (args.wait or args.download):
-        return created
-    if isinstance(created, dict) and str(created.get("status")).lower() in TERMINAL_STATUSES:
-        return finish_task(created, task_id or "", args)
-    if not task_id:
-        raise ClientError("创建响应没有返回 id 或 task_id，无法轮询")
-    result = wait_for_task(task_id, args.poll_interval, args.wait_timeout, args.timeout)
-    return finish_task(result, task_id, args)
+        return {"method": "POST", "url": api_url(video_endpoint(payload["model"])), "body": payload}
+    return create_video(payload, args)[1]
 
 
 def cmd_get(args: argparse.Namespace) -> Any:
-    result = request("GET", task_path(args.task_id), timeout=args.timeout)
-    return finish_task(result, args.task_id, args)
+    endpoint = lookup_endpoint(args)
+    result = query_task(args.task_id, endpoint, args.timeout)
+    return finish_task(result, args.task_id, args, endpoint)
 
 
 def cmd_wait(args: argparse.Namespace) -> Any:
-    result = wait_for_task(args.task_id, args.poll_interval, args.wait_timeout, args.timeout)
-    return finish_task(result, args.task_id, args)
+    endpoint = lookup_endpoint(args)
+    result = wait_for_task(args.task_id, args.poll_interval, args.wait_timeout, args.timeout, endpoint)
+    return finish_task(result, args.task_id, args, endpoint)
+
+
+def cmd_delete(args: argparse.Namespace) -> Any:
+    return request("DELETE", task_path(args.task_id, ARK_PATH), timeout=args.timeout)
 
 
 def cmd_upload(args: argparse.Namespace) -> Any:
@@ -825,6 +1020,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("doctor", help="检查本地配置；可查询已知任务验证鉴权")
     p.add_argument("--check", action="store_true")
     p.add_argument("--task-id")
+    p.add_argument("--model", choices=SUPPORTED_MODELS)
     add_common(p)
     p = sub.add_parser("create", help="创建视频任务，使用 model 查看支持的型号")
     p.add_argument("--model", help=f"模型 ID，默认 {DEFAULT_MODEL}")
@@ -841,18 +1037,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--audio-urls-json", "--audios-json")
     p.add_argument("--video-urls-json", "--videos-json")
     p.add_argument("--camera-motion", "--motion", help="Muse 镜头运动，如 zoom_in")
-    p.add_argument("--first-frame", "--image", "--input-reference", help="首帧图片 URL，Muse 也支持 Data URL")
-    p.add_argument("--last-frame", "--last-frame-url", help="尾帧图片 URL，Muse 也支持 Data URL")
+    p.add_argument("--first-frame", "--image", "--input-reference", help="首帧图片 URL，Muse 和 Seedance 也支持 Data URL")
+    p.add_argument("--last-frame", "--last-frame-url", help="尾帧图片 URL，Seedance 需搭配首帧")
     p.add_argument("--video-url", "--reference-video", action="append", help="参考视频 URL，可重复，Muse 续写仅一个")
     p.add_argument("--file-url", action="append", help="WAN 参考文件 URL，可重复")
     p.add_argument("--link-url", action="append", help="WAN 参考网页 URL，可重复")
     p.add_argument("--reference-task-type", "--omni-reference-task-type", choices=("auto", "reference", "edit", "extend"))
     p.add_argument("--output-format", choices=("mp4", "mov"))
     p.add_argument("--seed", type=int)
-    p.add_argument("--draft-task-id", help="Seedance 2.5 样片转正片，需指定目标分辨率")
+    p.add_argument("--draft-task-id", help="Seedance 2.5 标准版样片转正片")
+    p.add_argument("--priority", type=int, help="Seedance 2.0 任务优先级 0–9")
+    p.add_argument("--service-tier", choices=("default", "flex"), help="Seedance 2.5 服务等级")
+    p.add_argument("--execution-expires-after", type=int, help="Seedance 任务超时秒数")
+    p.add_argument("--safety-identifier", help="Seedance 终端用户标识")
     p.add_argument("--negative-prompt", help="Kling 负向提示词")
     p.add_argument("--camera-control", "--camera-control-json", help="Kling 镜头控制 JSON 对象")
-    p.add_argument("--callback-url", help="MiniMax 任务状态回调 URL")
+    p.add_argument("--callback-url", help="Seedance 或 MiniMax 任务状态回调 URL")
     for field in BOOL_FIELDS:
         p.add_argument("--" + field.replace("_", "-"), action=argparse.BooleanOptionalAction)
     p.add_argument("--body-file", help="完整请求 JSON 对象")
@@ -862,15 +1062,21 @@ def build_parser() -> argparse.ArgumentParser:
     add_common(p)
     p = sub.add_parser("get", help="查询单个任务")
     p.add_argument("task_id")
+    p.add_argument("--model", choices=SUPPORTED_MODELS)
     p.add_argument("--download")
     p.add_argument("--overwrite", action="store_true")
     add_common(p)
     p = sub.add_parser("wait", help="轮询任务直到终态")
     p.add_argument("task_id")
+    p.add_argument("--model", choices=SUPPORTED_MODELS)
     p.add_argument("--poll-interval", type=float, default=5.0)
     p.add_argument("--wait-timeout", type=float, default=30 * 60)
     p.add_argument("--download")
     p.add_argument("--overwrite", action="store_true")
+    add_common(p)
+    p = sub.add_parser("delete", help="仅限方舟 Seedance，取消排队任务或删除终态记录，运行中无法取消")
+    p.add_argument("task_id")
+    p.add_argument("--model", choices=tuple(ARK_MODELS))
     add_common(p)
     p = sub.add_parser("upload", help="上传本地参考图或音频")
     p.add_argument("kind", choices=("image", "audio"))
@@ -881,7 +1087,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def dispatch(args: argparse.Namespace) -> Any:
     commands = {"configure": cmd_configure, "model": cmd_model, "doctor": cmd_doctor,
-                "create": cmd_create, "get": cmd_get, "wait": cmd_wait, "upload": cmd_upload}
+                "create": cmd_create, "get": cmd_get, "wait": cmd_wait, "delete": cmd_delete, "upload": cmd_upload}
     try:
         return commands[args.command](args)
     except KeyError as exc:
@@ -895,7 +1101,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         result = dispatch(args)
         emit(result, getattr(args, "pretty", False), getattr(args, "output", None))
         if args.command in ("create", "get", "wait") and isinstance(result, dict):
-            if str(result.get("status")).lower() in TERMINAL_STATUSES - {"completed"}:
+            if str(result.get("status")).lower() in FAILURE_STATUSES:
                 return 1
         return 0
     except APIError as exc:

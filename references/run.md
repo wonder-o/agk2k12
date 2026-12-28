@@ -15,6 +15,7 @@ python -X utf8 scripts/agk2k12.py run --prompt-file brief.txt --image a.png --im
 - `--llm-model`、`--image-model`、`--video-model` 覆盖本次模型，省略则沿用已保存的设置。无设置时分别为 `gpt-6.2-sol`、`gpt-image-flash`、`muse-video`。
 - 传 `--image-prompt` 或 `--video-prompt` 可直接指定该阶段的实际提示词。图片用 `--size`、`--quality`。视频用 `--duration`、`--ratio`、`--resolution` 和适用时的 `--camera-motion`。生成图的 `--video-role` 可选 `first_frame`（默认）、`reference_image` 或 `last_frame`。
 - 先核对 [图片协议](api-contract.md) 和 [视频协议](api-reference.md) 中与所选型号相关的字段。Muse 不传分辨率，基础型号超过 10 秒会向上取到支持的固定时长，向用户说明实际秒数。部分型号的首尾帧要求自适应画幅。
+- 五款豆包 Seedance 2.0 和 2.5 模型使用方舟任务接口。`run` 只生成一张图，选择 `first_frame` 或 `reference_image`。2.5 首帧模式省略 `--ratio` 或传 `adaptive`。需要同时提供首尾帧时，用 `agk2video.py create --first-frame URL1 --last-frame URL2` 并指定模型。
 - 输出目录包含原文及实际提示词 `plan.json`、`image.png`、图片请求清单 `image.manifest.json` 和 `video.mp4`。有视频任务号时保存到 `video-task.json`。每次新生成使用未占用的文件名。
 
 ## 由 Agent 分步衔接
@@ -33,3 +34,5 @@ python -X utf8 scripts/agk2video.py wait TASK_ID --download video.mp4
 需要用户自定的规划结构时，可用 `agk2llm.py plan --system "用户指定的规划要求" --prompt-file brief.txt`。显式 `--system` 完整替换默认规划说明。`ask`、`analyze`、`review` 兼容命令按给定提示词工作，支持重复 `--image` 或 `--image-url`。
 
 如果中断，图片用 `agk2img.py wait --task-id TASK_ID`，视频用 `agk2video.py wait TASK_ID --download video.mp4`。已生成图片可直接用于后续视频步骤。提交结果不明确时先核对任务记录，避免重复扣费。
+
+续查 Seedance 时可按 `video-task.json` 中的 `model` 指定原型号，例如 `agk2video.py wait TASK_ID --model doubao-seedance-2-5 --download video.mp4`。客户端也可根据 `cgt-` 前缀识别方舟任务。

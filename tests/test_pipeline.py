@@ -108,6 +108,8 @@ class PipelineTests(unittest.TestCase):
         self.generate.assert_called_once()
 
     def test_edit_reference_order_final_prompts_and_reference_role(self):
+        self.video.side_effect = [{"id": "ark-job"},
+                                  {"status": "succeeded", "content": {"video_url": VIDEO_URL}}]
         files = [self.tmp / "二.png", self.tmp / "一.png"]
         for i, path in enumerate(files):
             path.write_bytes(base64.b64decode(PNG) + bytes([i]))
@@ -124,14 +126,24 @@ class PipelineTests(unittest.TestCase):
         self.generate.assert_not_called()
         self.assertEqual(self.edit.call_args.args[3], files)
         self.assertEqual(self.edit.call_args.args[2]["prompt"], "图二为场景，图一为主体")
-        body = self.video.call_args_list[0].kwargs["payload"]
-        self.assertEqual(body["prompt"], "转身，90°横移")
-        self.assertEqual(body["images"], [{"url": IMAGE_URL, "role": "reference_image"}])
+        post, get = self.video.call_args_list
+        self.assertEqual(post.args, ("POST", "/api/v3/contents/generations/tasks"))
+        self.assertEqual(get.args, ("GET", "/api/v3/contents/generations/tasks/ark-job"))
+        self.assertEqual(self.download.call_args.args[0], VIDEO_URL)
+        receipt = json.loads((self.out / "video-task.json").read_text(encoding="utf-8"))
+        self.assertEqual(receipt, {"task_id": "ark-job", "model": "doubao-seedance-2-5"})
+        body = post.kwargs["payload"]
+        self.assertEqual(body["content"], [
+            {"type": "text", "text": "转身，90°横移"},
+            {"type": "image_url", "image_url": {"url": IMAGE_URL}, "role": "reference_image"},
+        ])
         self.assertEqual(body["duration"], 6)
         self.assertEqual(body["resolution"], "1080p")
 
     def test_model_options_checked_before_any_remote_call(self):
         self.invoke("--video-model", "muse-video", "--resolution", "1080p", expected=1)
+        self.invoke("--video-model", "doubao-seedance-2-5-flash", "--ratio", "16:9", expected=1)
+        self.invoke("--video-model", "doubao-seedance-2-0", "--video-role", "last_frame", expected=1)
         self.assert_no_remote()
         self.assertFalse(self.out.exists())
 

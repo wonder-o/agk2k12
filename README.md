@@ -145,6 +145,8 @@ python -X utf8 scripts/agk2k12.py run --prompt "风扇开始转动，桌上纸�
 
 Muse 不传 `--resolution`。使用 `muse-video` 请求 11 至 60 秒时，客户端会向上选择能覆盖目标时长的固定型号，例如 12 秒会选用 20 秒型号。提交前请核对预演结果中的实际型号和时长。
 
+豆包 Seedance 2.0（标准、Fast、Mini）和 2.5（标准、Flash）使用火山方舟任务接口，沿用共享的 Aigokey API Key。2.5 使用首帧时，省略 `--ratio` 或传 `adaptive`。可用 `python -X utf8 scripts/agk2video.py create --model doubao-seedance-2-5 --prompt "纸鹤飞过湖面" --duration 6 --dry-run` 在本地检查请求。
+
 ### 只执行需要的步骤
 
 以下各行可以单独运行，**会调用远程服务**。读图和改图示例分别需要提前准备 `geometry.png` 和 `playground.png`。只想预演时，在相应命令末尾加 `--dry-run`。
@@ -189,6 +191,8 @@ python -X utf8 scripts/agk2img.py wait --task-id IMAGE_TASK_ID
 python -X utf8 scripts/agk2video.py get VIDEO_TASK_ID
 python -X utf8 scripts/agk2video.py wait VIDEO_TASK_ID --download output/wind/video.mp4
 ```
+
+视频续查可加 `--model` 指定 `video-task.json` 中的原型号。省略时，`cgt-` 开头的任务号自动走方舟，其他任务号按当前模型选择接口。
 
 如果没有收到任务编号，先查本地记录和平台任务状态。确认提交结果前请勿重复运行，以免再次计费。
 
